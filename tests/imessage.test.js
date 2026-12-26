@@ -140,3 +140,58 @@ test('runLiveAiReview handles missing key, HTTP 401, structured JSON, and non-JS
   assert.equal(plainTextFallback.ok, true);
   assert.equal(plainTextFallback.rawText, 'Plain unformatted coaching advice.');
 });
+
+test('parseIMessageText preserves real sentences starting with Read/Today/Friday and handles two named speakers and tapbacks', () => {
+  const raw = `
+    Yesterday
+    Read that article you sent, loved it!
+    Today was crazy, got home at 10:30 pm
+    Friday works, meet at 7:00
+    Emphasized "Friday works, meet at 7:00"
+    Not Delivered
+    Oct 12, 2026, 10:42 PM
+    Read Yesterday
+  `;
+  const msgs = parseIMessageText(raw);
+  assert.equal(msgs.length, 3);
+  assert.equal(msgs[0].text, 'Read that article you sent, loved it!');
+  assert.equal(msgs[1].text, 'Today was crazy, got home at 10:30 pm');
+  assert.equal(msgs[2].text, 'Friday works, meet at 7:00');
+
+  const named = parseIMessageText('Alex: Hey what is up\nSam: Not much, you?\nAlex: Wanna grab coffee?');
+  assert.deepEqual(named.map((m) => m.sender), ['me', 'her', 'me']);
+});
+
+test('analyzeConversation handles single-line paste without false 3x skew and does not mark warm confirmation as fizzle', () => {
+  const single = analyzeConversation([{ sender: 'me', text: 'Hey' }]);
+  assert.equal(single.investmentRatio, 1);
+  assert.equal(single.signals.some((s) => /Heavy investment skew/i.test(s.title)), false);
+
+  const warmConfirm = analyzeConversation([
+    { sender: 'me', text: 'Tacos at 7 on Thursday?' },
+    { sender: 'her', text: 'See you at 7' }
+  ]);
+  assert.equal(warmConfirm.endingState, 'high_note');
+});
+
+test('runLiveAiReview redacts API key from network errors and falls back cleanly on whitespace model', async () => {
+  const msgs = [{ sender: 'me', text: 'Hey' }, { sender: 'her', text: 'Hey!' }];
+  const analysis = analyzeConversation(msgs);
+  const secret = 'AIzaSuperSecretKey12345';
+
+  let calledUrl = '';
+  const netFail = await runLiveAiReview({
+    provider: 'gemini',
+    model: '   ',
+    apiKey: secret,
+    messages: msgs,
+    analysis,
+    fetchImpl: async (url) => {
+      calledUrl = url;
+      throw new Error(`Failed to fetch ${url}`);
+    }
+  });
+  assert.equal(netFail.ok, false);
+  assert.match(calledUrl, /gemini-2\.5-flash/);
+  assert.equal(netFail.error.includes(secret), false, 'API key must never appear in UI error');
+});

@@ -94,3 +94,61 @@ test('pinQuest and completeQuest log reflection and award quest XP once', () => 
   assert.equal(getLevelInfo(s.xp).level, 1);
   assert.ok(getLevelInfo(350).level > 1);
 });
+
+test('loadState sanitizes arrays, Infinity, bad dates, invalid diagnostic shapes, and non-string aiSettings', () => {
+  const arrStore = makeMemStorage({ [STORAGE_KEY]: JSON.stringify([1, 2, 3]) });
+  const fromArr = loadState(arrStore);
+  assert.equal(fromArr.xp, 0);
+  assert.equal(fromArr[0], undefined);
+
+  const corrupt = makeMemStorage({
+    [STORAGE_KEY]: JSON.stringify({
+      xp: 1e400,
+      streak: -5,
+      lastActiveDate: 'not-a-date',
+      rapidFireBest: 'oops',
+      diagnostic: { primaryLeak: 'bogus', scores: null },
+      completedSims: ['bad'],
+      questLog: [null, 'bad', { id: 'q1', title: 'Valid', completedAt: '2026-12-26' }],
+      savedReviews: [42, { headline: 'Ok', nextMove: 'Wait', savedAt: '2026-12-26' }],
+      aiSettings: { provider: 'gemini', model: 123, apiKey: null }
+    })
+  });
+  const s = loadState(corrupt);
+  assert.equal(s.xp, 0);
+  assert.equal(s.streak, 0);
+  assert.equal(s.lastActiveDate, null);
+  assert.equal(s.rapidFireBest, 0);
+  assert.equal(s.diagnostic, null);
+  assert.deepEqual(s.completedSims, {});
+  assert.equal(s.questLog.length, 1);
+  assert.equal(s.savedReviews.length, 1);
+  assert.equal(typeof s.aiSettings.model, 'string');
+  assert.equal(s.aiSettings.apiKey, '');
+
+  // Ensure streak is not frozen after recovering from bad lastActiveDate
+  const act = recordActivity(s, { type: 'lesson', id: 'rhythm-1', xp: 25, todayStr: '2026-12-26' });
+  assert.equal(act.state.streak, 1);
+});
+
+test('diagnostic retake and zero-score rapid-fire do not farm XP, and same-day duplicate quest is deduplicated', () => {
+  let s = createDefaultState();
+  const d1 = recordActivity(s, { type: 'diagnostic', id: 'checkin', xp: 20, todayStr: '2026-12-26' });
+  const d2 = recordActivity(d1.state, { type: 'diagnostic', id: 'checkin', xp: 20, todayStr: '2026-12-26' });
+  assert.equal(d1.xpAwarded, 20);
+  assert.equal(d2.xpAwarded, 0);
+
+  const rf1 = recordActivity(d2.state, { type: 'rapid_fire', id: 'rf', xp: 20, todayStr: '2026-12-26', meta: { score: 0 } });
+  const rf2 = recordActivity(rf1.state, { type: 'rapid_fire', id: 'rf', xp: 20, todayStr: '2026-12-26', meta: { score: 0 } });
+  assert.equal(rf1.xpAwarded, 20);
+  assert.equal(rf2.xpAwarded, 0);
+
+  let qState = pinQuest(rf2.state, { id: 'q1', title: 'Test Quest', pillar: 'rhythm', prompt: 'Do it' });
+  qState = completeQuest(qState, { reflection: 'First', todayStr: '2026-12-26' });
+  qState = pinQuest(qState, { id: 'q1', title: 'Test Quest', pillar: 'rhythm', prompt: 'Do it' });
+  const xpBeforeDup = qState.xp;
+  qState = completeQuest(qState, { reflection: 'Updated note', todayStr: '2026-12-26' });
+  assert.equal(qState.xp, xpBeforeDup);
+  assert.equal(qState.questLog.length, 1);
+  assert.equal(qState.questLog[0].reflection, 'Updated note');
+});

@@ -124,6 +124,9 @@ export function initApp(rootEl) {
   let reviewAiOpen = Boolean(state.aiSettings.apiKey);
   let reviewAiLoading = false;
   let reviewAiResult = null;
+  let reviewAiReqSeq = 0;
+  let aiDraftModel = state.aiSettings.model;
+  let aiDraftKey = state.aiSettings.apiKey;
   let reviewNewBubbleText = '';
   let reviewNewBubbleSender = 'me';
   let confirmReset = false;
@@ -954,15 +957,15 @@ export function initApp(rootEl) {
                   </div>
                   <div>
                     <label class="xs muted" for="ai-model-input" style="display:block; margin-bottom:4px;">Model</label>
-                    <input id="ai-model-input" class="input" type="text" value="${escapeHtml(state.aiSettings.model)}" />
+                    <input id="ai-model-input" class="input" type="text" value="${escapeHtml(aiDraftModel)}" />
                   </div>
                 </div>
 
                 <label class="xs muted" for="ai-key-input" style="display:block; margin-bottom:4px;">API Key (stored strictly in localStorage; sent only to your selected provider)</label>
                 <div class="row" style="flex-wrap:wrap;">
-                  <input id="ai-key-input" class="input" style="flex:1; min-width:200px;" type="password" value="${escapeHtml(state.aiSettings.apiKey)}" placeholder="Paste Gemini or OpenAI API key..." />
+                  <input id="ai-key-input" class="input" style="flex:1; min-width:200px;" type="password" value="${escapeHtml(aiDraftKey)}" placeholder="Paste Gemini or OpenAI API key..." />
                   <button class="btn btn-sm" data-action="save-ai-settings">Save Key</button>
-                  ${state.aiSettings.apiKey ? '<button class="btn btn-ghost btn-sm" data-action="clear-ai-key">Clear Key</button>' : ''}
+                  ${state.aiSettings.apiKey || aiDraftKey ? '<button class="btn btn-ghost btn-sm" data-action="clear-ai-key">Clear Key</button>' : ''}
                 </div>
               </div>
             ` : ''}
@@ -1092,9 +1095,17 @@ export function initApp(rootEl) {
   rootEl.addEventListener('change', (e) => {
     const target = e.target;
     if (target.id === 'ai-provider-select') {
-      const provider = target.value;
-      state.aiSettings.provider = provider;
-      state.aiSettings.model = provider === 'openai' ? 'gpt-4o-mini' : 'gemini-2.5-flash';
+      const provider = target.value === 'openai' ? 'openai' : 'gemini';
+      const nextModel = provider === 'openai' ? 'gpt-4o-mini' : 'gemini-2.5-flash';
+      aiDraftModel = nextModel;
+      state = {
+        ...state,
+        aiSettings: {
+          ...state.aiSettings,
+          provider,
+          model: nextModel
+        }
+      };
       persist();
       render();
     } else if (target.id === 'add-bubble-sender') {
@@ -1107,6 +1118,8 @@ export function initApp(rootEl) {
     if (target.id === 'review-raw-input') reviewRawText = target.value;
     else if (target.id === 'review-context-input') reviewContext = target.value;
     else if (target.id === 'add-bubble-text') reviewNewBubbleText = target.value;
+    else if (target.id === 'ai-model-input') aiDraftModel = target.value;
+    else if (target.id === 'ai-key-input') aiDraftKey = target.value;
   });
 
   rootEl.addEventListener('click', async (e) => {
@@ -1184,7 +1197,7 @@ export function initApp(rootEl) {
         persist();
         diagMode = 'results';
         render();
-        showToast('Momentum profile updated!');
+        showToast(res.xpAwarded ? `Momentum profile updated! +${res.xpAwarded} XP` : 'Momentum profile updated!');
       }
       return;
     }
@@ -1247,10 +1260,12 @@ export function initApp(rootEl) {
     if (action === 'complete-quest') {
       const inp = rootEl.querySelector('#quest-reflection-input');
       const reflection = inp ? inp.value : '';
+      const prevXp = state.xp;
       state = completeQuest(state, { reflection });
+      const gained = state.xp - prevXp;
       persist();
       render();
-      showToast('Quest logged! +20 XP');
+      showToast(gained > 0 ? `Quest logged! +${gained} XP` : 'Quest reflection updated!');
       return;
     }
 
@@ -1274,11 +1289,21 @@ export function initApp(rootEl) {
     }
 
     if (action === 'confirm-reset') {
+      reviewAiReqSeq += 1;
       state = resetState();
       confirmReset = false;
       diagMode = 'intro';
+      diagAnswers = {};
       activeLesson = null;
+      practiceSubMode = 'menu';
+      reviewRawText = '';
+      reviewContext = '';
+      reviewMessages = [];
+      reviewAnalysis = null;
+      reviewAiLoading = false;
       reviewAiResult = null;
+      aiDraftModel = state.aiSettings.model;
+      aiDraftKey = '';
       render();
       showToast('Local progress cleared');
       return;
@@ -1355,6 +1380,8 @@ export function initApp(rootEl) {
     if (action === 'load-sample') {
       const sample = SAMPLE_THREADS.find((s) => s.id === btn.dataset.id);
       if (!sample) return;
+      reviewAiReqSeq += 1;
+      reviewAiLoading = false;
       reviewRawText = sample.raw;
       reviewContext = sample.context;
       reviewMessages = parseIMessageText(sample.raw);
@@ -1366,6 +1393,8 @@ export function initApp(rootEl) {
     }
 
     if (action === 'clear-review') {
+      reviewAiReqSeq += 1;
+      reviewAiLoading = false;
       reviewRawText = '';
       reviewContext = '';
       reviewMessages = [];
@@ -1376,6 +1405,8 @@ export function initApp(rootEl) {
     }
 
     if (action === 'parse-review') {
+      reviewAiReqSeq += 1;
+      reviewAiLoading = false;
       reviewMessages = parseIMessageText(reviewRawText);
       reviewAiResult = null;
       recomputeReview();
@@ -1389,6 +1420,8 @@ export function initApp(rootEl) {
     if (action === 'flip-bubble') {
       const idx = Number(btn.dataset.idx);
       if (reviewMessages[idx]) {
+        reviewAiReqSeq += 1;
+        reviewAiLoading = false;
         reviewMessages[idx].sender = reviewMessages[idx].sender === 'me' ? 'her' : 'me';
         reviewAiResult = null;
         recomputeReview();
@@ -1399,6 +1432,8 @@ export function initApp(rootEl) {
 
     if (action === 'del-bubble') {
       const idx = Number(btn.dataset.idx);
+      reviewAiReqSeq += 1;
+      reviewAiLoading = false;
       reviewMessages.splice(idx, 1);
       reviewAiResult = null;
       recomputeReview();
@@ -1409,6 +1444,8 @@ export function initApp(rootEl) {
     if (action === 'add-bubble') {
       const txt = reviewNewBubbleText.trim();
       if (!txt) return;
+      reviewAiReqSeq += 1;
+      reviewAiLoading = false;
       reviewMessages.push({ id: `m-add-${Date.now()}`, sender: reviewNewBubbleSender, text: txt });
       reviewNewBubbleText = '';
       reviewAiResult = null;
@@ -1444,8 +1481,11 @@ export function initApp(rootEl) {
 
     if (action === 'save-ai-settings') {
       const prov = rootEl.querySelector('#ai-provider-select')?.value || state.aiSettings.provider;
-      const mod = rootEl.querySelector('#ai-model-input')?.value?.trim() || state.aiSettings.model;
-      const key = rootEl.querySelector('#ai-key-input')?.value?.trim() || '';
+      const defaultMod = prov === 'openai' ? 'gpt-4o-mini' : 'gemini-2.5-flash';
+      const mod = aiDraftModel.trim() || defaultMod;
+      const key = aiDraftKey.trim();
+      aiDraftModel = mod;
+      aiDraftKey = key;
       state = { ...state, aiSettings: { provider: prov, model: mod, apiKey: key } };
       persist();
       render();
@@ -1454,6 +1494,7 @@ export function initApp(rootEl) {
     }
 
     if (action === 'clear-ai-key') {
+      aiDraftKey = '';
       state = { ...state, aiSettings: { ...state.aiSettings, apiKey: '' } };
       persist();
       render();
@@ -1462,24 +1503,26 @@ export function initApp(rootEl) {
     }
 
     if (action === 'run-live-ai') {
-      // Grab any unsaved edits in settings inputs before running
-      const provEl = rootEl.querySelector('#ai-provider-select');
-      const modEl = rootEl.querySelector('#ai-model-input');
-      const keyEl = rootEl.querySelector('#ai-key-input');
-      if (provEl && modEl && keyEl) {
-        state = {
-          ...state,
-          aiSettings: {
-            provider: provEl.value,
-            model: modEl.value.trim() || state.aiSettings.model,
-            apiKey: keyEl.value.trim()
-          }
-        };
-        persist();
-      }
-      if (!state.aiSettings.apiKey) {
+      const prov = state.aiSettings.provider;
+      const defaultMod = prov === 'openai' ? 'gpt-4o-mini' : 'gemini-2.5-flash';
+      const mod = aiDraftModel.trim() || defaultMod;
+      const key = aiDraftKey.trim();
+      aiDraftModel = mod;
+      aiDraftKey = key;
+      state = {
+        ...state,
+        aiSettings: { provider: prov, model: mod, apiKey: key }
+      };
+      persist();
+
+      if (!key) {
         reviewAiOpen = true;
+        reviewAiResult = { ok: false, error: 'Please paste your API key first to run a live AI tone read.' };
+        render();
+        return;
       }
+
+      const reqId = ++reviewAiReqSeq;
       reviewAiLoading = true;
       reviewAiResult = null;
       render();
@@ -1488,10 +1531,11 @@ export function initApp(rootEl) {
         provider: state.aiSettings.provider,
         model: state.aiSettings.model,
         apiKey: state.aiSettings.apiKey,
-        messages: reviewMessages,
+        messages: reviewMessages.map((m) => ({ ...m })),
         analysis: reviewAnalysis,
         context: reviewContext
       });
+      if (reqId !== reviewAiReqSeq) return;
       reviewAiLoading = false;
       reviewAiResult = res;
       render();

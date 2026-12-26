@@ -46,10 +46,15 @@ ${css}
 
 ${bundledJs}
 
-  document.addEventListener('DOMContentLoaded', () => {
+  const boot = () => {
     const root = document.getElementById('app');
     if (root) initApp(root);
-  });
+  };
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', boot);
+  } else {
+    boot();
+  }
 })();
   </script>
 </body>

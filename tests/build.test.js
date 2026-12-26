@@ -12,5 +12,6 @@ test('built orbit_coach.html is self-contained, parses with zero syntax errors, 
 
   const scriptMatch = html.match(/<script>([\s\S]*?)<\/script>/);
   assert.ok(scriptMatch, 'Inline <script> tag must exist');
+  assert.match(scriptMatch[1], /document\.readyState/);
   assert.doesNotThrow(() => new vm.Script(scriptMatch[1]));
 });

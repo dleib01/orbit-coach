@@ -10,6 +10,41 @@ const LEVEL_TIERS = [
   { level: 5, title: 'Centered', minXp: 650 }
 ];
 
+function isPlainObject(v) {
+  return Boolean(v) && typeof v === 'object' && !Array.isArray(v);
+}
+
+function isValidDateStr(v) {
+  if (typeof v !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(v)) return false;
+  const d = new Date(`${v}T00:00:00Z`);
+  return !Number.isNaN(d.getTime());
+}
+
+function sanitizeNonNegInt(v) {
+  return typeof v === 'number' && Number.isFinite(v) && v >= 0 ? Math.floor(v) : 0;
+}
+
+function sanitizeDiagnostic(raw) {
+  if (!isPlainObject(raw)) return null;
+  if (!PILLARS.includes(raw.primaryLeak)) return null;
+  if (!isPlainObject(raw.scores)) return null;
+  const scores = {};
+  for (const p of PILLARS) {
+    const val = raw.scores[p];
+    if (typeof val !== 'number' || !Number.isFinite(val)) return null;
+    scores[p] = Math.max(0, Math.min(100, Math.round(val)));
+  }
+  const recommendedCourseId = PILLARS.includes(raw.recommendedCourseId)
+    ? raw.recommendedCourseId
+    : raw.primaryLeak;
+  return {
+    scores,
+    primaryLeak: raw.primaryLeak,
+    recommendedCourseId,
+    takenAt: typeof raw.takenAt === 'string' ? raw.takenAt : ''
+  };
+}
+
 export function getTodayStr(date = new Date()) {
   const y = date.getFullYear();
   const m = String(date.getMonth() + 1).padStart(2, '0');
@@ -18,10 +53,9 @@ export function getTodayStr(date = new Date()) {
 }
 
 function dayDiff(prevStr, currStr) {
-  if (!prevStr || !currStr) return null;
+  if (!isValidDateStr(prevStr) || !isValidDateStr(currStr)) return null;
   const p = new Date(`${prevStr}T00:00:00Z`);
   const c = new Date(`${currStr}T00:00:00Z`);
-  if (Number.isNaN(p.getTime()) || Number.isNaN(c.getTime())) return null;
   return Math.round((c.getTime() - p.getTime()) / 86400000);
 }
 
@@ -32,9 +66,11 @@ export function createDefaultState() {
     lastActiveDate: null,
     diagnostic: null,
     previousDiagnostic: null,
+    diagnosticAwarded: false,
     completedLessons: [],
     completedSims: {},
     rapidFireBest: 0,
+    rapidFireCompleted: false,
     activeQuest: null,
     questLog: [],
     savedReviews: [],
@@ -62,20 +98,70 @@ export function loadState(storage) {
     const raw = store.getItem(STORAGE_KEY);
     if (!raw) return defaults;
     const parsed = JSON.parse(raw);
-    if (!parsed || typeof parsed !== 'object') return defaults;
+    if (!isPlainObject(parsed)) return defaults;
+
+    const rawAi = isPlainObject(parsed.aiSettings) ? parsed.aiSettings : {};
+    const provider = rawAi.provider === 'openai' ? 'openai' : 'gemini';
+    const defaultModel = provider === 'openai' ? 'gpt-4o-mini' : 'gemini-2.5-flash';
+    const model = typeof rawAi.model === 'string' && rawAi.model.trim() ? rawAi.model.trim() : defaultModel;
+    const apiKey = typeof rawAi.apiKey === 'string' ? rawAi.apiKey : '';
+
+    const activeQuest = isPlainObject(parsed.activeQuest) &&
+      typeof parsed.activeQuest.id === 'string' &&
+      typeof parsed.activeQuest.title === 'string'
+      ? {
+          id: parsed.activeQuest.id,
+          title: parsed.activeQuest.title,
+          pillar: PILLARS.includes(parsed.activeQuest.pillar) ? parsed.activeQuest.pillar : 'rhythm',
+          prompt: typeof parsed.activeQuest.prompt === 'string' ? parsed.activeQuest.prompt : '',
+          pinnedAt: typeof parsed.activeQuest.pinnedAt === 'string' ? parsed.activeQuest.pinnedAt : ''
+        }
+      : null;
+
+    const questLog = Array.isArray(parsed.questLog)
+      ? parsed.questLog
+          .filter((q) => isPlainObject(q) && typeof q.title === 'string')
+          .map((q) => ({
+            id: typeof q.id === 'string' ? q.id : 'quest',
+            title: q.title,
+            pillar: PILLARS.includes(q.pillar) ? q.pillar : 'rhythm',
+            prompt: typeof q.prompt === 'string' ? q.prompt : '',
+            reflection: typeof q.reflection === 'string' ? q.reflection : '',
+            completedAt: typeof q.completedAt === 'string' ? q.completedAt : ''
+          }))
+      : [];
+
+    const savedReviews = Array.isArray(parsed.savedReviews)
+      ? parsed.savedReviews
+          .filter((r) => isPlainObject(r) && typeof r.headline === 'string')
+          .map((r) => ({
+            headline: r.headline,
+            nextMove: typeof r.nextMove === 'string' ? r.nextMove : '',
+            savedAt: typeof r.savedAt === 'string' ? r.savedAt : ''
+          }))
+      : [];
+
+    const diagnostic = sanitizeDiagnostic(parsed.diagnostic);
+    const previousDiagnostic = sanitizeDiagnostic(parsed.previousDiagnostic);
+
     return {
       ...defaults,
-      ...parsed,
-      xp: typeof parsed.xp === 'number' && parsed.xp >= 0 ? parsed.xp : 0,
-      streak: typeof parsed.streak === 'number' && parsed.streak >= 0 ? parsed.streak : 0,
-      completedLessons: Array.isArray(parsed.completedLessons) ? parsed.completedLessons : [],
-      completedSims: parsed.completedSims && typeof parsed.completedSims === 'object' ? parsed.completedSims : {},
-      questLog: Array.isArray(parsed.questLog) ? parsed.questLog : [],
-      savedReviews: Array.isArray(parsed.savedReviews) ? parsed.savedReviews : [],
-      aiSettings: {
-        ...defaults.aiSettings,
-        ...(parsed.aiSettings && typeof parsed.aiSettings === 'object' ? parsed.aiSettings : {})
-      }
+      xp: sanitizeNonNegInt(parsed.xp),
+      streak: sanitizeNonNegInt(parsed.streak),
+      lastActiveDate: isValidDateStr(parsed.lastActiveDate) ? parsed.lastActiveDate : null,
+      diagnostic,
+      previousDiagnostic,
+      diagnosticAwarded: Boolean(parsed.diagnosticAwarded || diagnostic),
+      completedLessons: Array.isArray(parsed.completedLessons)
+        ? parsed.completedLessons.filter((id) => typeof id === 'string')
+        : [],
+      completedSims: isPlainObject(parsed.completedSims) ? { ...parsed.completedSims } : {},
+      rapidFireBest: sanitizeNonNegInt(parsed.rapidFireBest),
+      rapidFireCompleted: Boolean(parsed.rapidFireCompleted || sanitizeNonNegInt(parsed.rapidFireBest) > 0),
+      activeQuest,
+      questLog,
+      savedReviews,
+      aiSettings: { provider, model, apiKey }
     };
   } catch {
     return defaults;
@@ -139,7 +225,7 @@ export function scoreDiagnostic(answers) {
 }
 
 export function recordActivity(state, { type, id, xp = 25, todayStr = getTodayStr(), meta = null }) {
-  let next = {
+  const next = {
     ...state,
     completedLessons: [...state.completedLessons],
     completedSims: { ...state.completedSims }
@@ -160,9 +246,19 @@ export function recordActivity(state, { type, id, xp = 25, todayStr = getTodaySt
       completedAt: todayStr,
       ...(meta || {})
     };
+  } else if (type === 'diagnostic') {
+    if (next.diagnosticAwarded) {
+      alreadyDone = true;
+    } else {
+      next.diagnosticAwarded = true;
+    }
   } else if (type === 'rapid_fire') {
-    const score = meta && typeof meta.score === 'number' ? meta.score : 0;
-    if (next.rapidFireBest > 0) alreadyDone = true;
+    const score = meta && typeof meta.score === 'number' && Number.isFinite(meta.score) ? meta.score : 0;
+    if (next.rapidFireCompleted) {
+      alreadyDone = true;
+    } else {
+      next.rapidFireCompleted = true;
+    }
     next.rapidFireBest = Math.max(next.rapidFireBest, score);
   }
 
@@ -171,7 +267,7 @@ export function recordActivity(state, { type, id, xp = 25, todayStr = getTodaySt
 
   let streakChanged = false;
   const diff = dayDiff(next.lastActiveDate, todayStr);
-  if (!next.lastActiveDate) {
+  if (!next.lastActiveDate || diff === null) {
     next.streak = 1;
     next.lastActiveDate = todayStr;
     streakChanged = true;
@@ -179,7 +275,7 @@ export function recordActivity(state, { type, id, xp = 25, todayStr = getTodaySt
     next.streak += 1;
     next.lastActiveDate = todayStr;
     streakChanged = true;
-  } else if (diff !== null && diff > 1) {
+  } else if (diff > 1) {
     next.streak = 1;
     next.lastActiveDate = todayStr;
     streakChanged = true;
@@ -188,7 +284,7 @@ export function recordActivity(state, { type, id, xp = 25, todayStr = getTodaySt
   return { state: next, xpAwarded, streakChanged };
 }
 
-export function pinQuest(state, quest) {
+export function pinQuest(state, quest, todayStr = getTodayStr()) {
   return {
     ...state,
     activeQuest: {
@@ -196,7 +292,7 @@ export function pinQuest(state, quest) {
       title: quest.title,
       pillar: quest.pillar,
       prompt: quest.prompt,
-      pinnedAt: getTodayStr()
+      pinnedAt: todayStr
     }
   };
 }
@@ -208,17 +304,27 @@ export function completeQuest(state, { reflection = '', todayStr = getTodayStr()
     reflection: String(reflection || '').trim(),
     completedAt: todayStr
   };
-  const alreadyLogged = state.questLog.some((q) => q.id === entry.id && q.completedAt === todayStr);
+  const existingIdx = state.questLog.findIndex((q) => q.id === entry.id && q.completedAt === todayStr);
+  const alreadyLogged = existingIdx !== -1;
+
   const { state: updated } = recordActivity(state, {
     type: 'quest',
     id: `${entry.id}:${todayStr}`,
     xp: alreadyLogged ? 0 : 20,
     todayStr
   });
+
+  let nextLog;
+  if (alreadyLogged) {
+    nextLog = updated.questLog.map((q, i) => (i === existingIdx ? { ...q, reflection: entry.reflection } : q));
+  } else {
+    nextLog = [entry, ...updated.questLog].slice(0, 30);
+  }
+
   return {
     ...updated,
     activeQuest: null,
-    questLog: [entry, ...updated.questLog].slice(0, 30)
+    questLog: nextLog
   };
 }
 

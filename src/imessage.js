@@ -1,16 +1,20 @@
 const NOISE_PATTERNS = [
-  /^delivered$/i,
-  /^read(\s+.*)?$/i,
-  /^iMessage$/i,
+  /^(?:not\s+)?delivered$/i,
+  /^read(?:\s+(?:today|yesterday|monday|tuesday|wednesday|thursday|friday|saturday|sunday|mon|tue|wed|thu|fri|sat|sun|\d{1,2}:\d{2}(?:\s*(?:am|pm))?|\d{1,2}\/\d{1,2}(?:\/\d{2,4})?|(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)\s+\d{1,2}(?:,?\s+\d{4})?(?:,?\s*(?:at\s+)?\d{1,2}:\d{2}\s*(?:am|pm)?)?))?$/i,
+  /^imessage$/i,
   /^text message$/i,
   /^sms$/i,
-  /^(today|yesterday|mon|tue|wed|thu|fri|sat|sun|monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b.*\d{1,2}:\d{2}\s*(am|pm)?$/i,
-  /^\d{1,2}:\d{2}\s*(am|pm)$/i,
-  /^(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)\s+\d{1,2}(,?\s+\d{4})?(\s+at\s+\d{1,2}:\d{2}\s*(am|pm)?)?$/i,
-  /^loved\s+".+"$/i,
-  /^liked\s+".+"$/i,
-  /^laughed at\s+".+"$/i
+  /^(?:today|yesterday)$/i,
+  /^(?:today|yesterday|mon|tue|wed|thu|fri|sat|sun|monday|tuesday|wednesday|thursday|friday|saturday|sunday)(?:,?\s+(?:at\s+)?)?\d{1,2}:\d{2}\s*(?:am|pm)?$/i,
+  /^\d{1,2}:\d{2}\s*(?:am|pm)$/i,
+  /^(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)\s+\d{1,2}(?:,?\s+\d{4})?(?:,?\s*(?:at\s+)?\d{1,2}:\d{2}\s*(?:am|pm)?)?$/i,
+  /^(?:loved|liked|disliked|laughed at|emphasized|questioned)\s+[“"].+[”"]$/i,
+  /^(?:me|her|she|i|myself|you|friend)\s*:\s*$/i
 ];
+
+const NON_SPEAKER_PREFIXES = new Set([
+  'plan', 'note', 'tip', 'update', 'context', 'subject', 'reminder', 'ps', 're', 'fyi', 'btw', 'tldr'
+]);
 
 const HEDGING_PATTERNS = [
   { label: 'no worries if not', regex: /\bno worries if\b|\bno pressure\b/i },
@@ -22,6 +26,8 @@ const HEDGING_PATTERNS = [
 
 const FIZZLE_REGEX = /^(haha+|hahaha+|lol+|lmao+|yeah+|yep+|yup+|true+|nice+|cool+|for sure|same|ok+|okay|k|bet|word|sounds good|haha yeah|yeah haha|haha nice|lol yeah|haha true|it was (?:pretty )?good|haha yeah it was (?:pretty )?good)[\s!.?😂😅]*$/i;
 
+const WARM_CONFIRM_REGEX = /\b(see you|can't wait|cant wait|deal|i'm in|im in|down|awesome|perfect|love|miss|yay|yes|excited|looking forward)\b|[!?😊🙌❤️🔥🥰✨]/i;
+
 function isMetadataNoise(line) {
   return NOISE_PATTERNS.some((p) => p.test(line));
 }
@@ -32,6 +38,16 @@ function countWords(text) {
   return cleaned.split(/\s+/).filter(Boolean).length;
 }
 
+function redactSecret(text, secret) {
+  let out = String(text || '');
+  if (!secret) return out;
+  const variants = [secret, encodeURIComponent(secret)];
+  for (const v of variants) {
+    if (v) out = out.split(v).join('[REDACTED]');
+  }
+  return out;
+}
+
 export function parseIMessageText(rawText) {
   const lines = String(rawText || '')
     .split(/\r?\n/)
@@ -40,6 +56,7 @@ export function parseIMessageText(rawText) {
 
   const messages = [];
   let nextAlternating = 'me';
+  const namedSpeakers = new Map();
 
   for (let i = 0; i < lines.length; i += 1) {
     const line = lines[i];
@@ -58,10 +75,15 @@ export function parseIMessageText(rawText) {
       sender = 'her';
       text = herMatch[1].trim();
       nextAlternating = 'me';
-    } else if (genericNameMatch) {
-      sender = 'her';
+    } else if (genericNameMatch && !NON_SPEAKER_PREFIXES.has(genericNameMatch[1].toLowerCase())) {
+      const key = genericNameMatch[1].toLowerCase();
+      if (!namedSpeakers.has(key)) {
+        const assigned = namedSpeakers.size === 0 ? 'me' : 'her';
+        namedSpeakers.set(key, assigned);
+      }
+      sender = namedSpeakers.get(key);
       text = genericNameMatch[2].trim();
-      nextAlternating = 'me';
+      nextAlternating = sender === 'me' ? 'her' : 'me';
     } else {
       nextAlternating = sender === 'me' ? 'her' : 'me';
     }
@@ -109,9 +131,10 @@ export function analyzeConversation(messages = [], context = '') {
     }
   }
 
-  const investmentRatio = herWords > 0
+  const hasBothSides = meMsgs > 0 && herMsgs > 0;
+  const investmentRatio = hasBothSides && herWords > 0
     ? Number((meWords / herWords).toFixed(2))
-    : meWords > 0 ? 3.0 : 1.0;
+    : meWords >= 15 && herWords === 0 ? 3.0 : 1.0;
 
   const hedgingHits = Array.from(hedgingSet);
 
@@ -121,7 +144,10 @@ export function analyzeConversation(messages = [], context = '') {
     const lastWords = countWords(last.text);
     if (last.sender === 'me' && currentMeStreak >= 2) {
       endingState = 'unanswered_me';
-    } else if (last.sender === 'her' && (FIZZLE_REGEX.test(last.text) || (lastWords <= 4 && !/[!?😊🙌❤️]/.test(last.text)))) {
+    } else if (
+      last.sender === 'her' &&
+      (FIZZLE_REGEX.test(last.text) || (lastWords <= 2 && !WARM_CONFIRM_REGEX.test(last.text)))
+    ) {
       endingState = 'fizzle';
     } else if (last.sender === 'me') {
       endingState = 'her_turn';
@@ -132,13 +158,13 @@ export function analyzeConversation(messages = [], context = '') {
 
   const signals = [];
 
-  if (investmentRatio >= 1.8) {
+  if (investmentRatio >= 1.8 && (hasBothSides || meWords >= 15)) {
     signals.push({
       tone: 'alert',
       title: `Heavy investment skew (${investmentRatio}x more words from you)`,
-      detail: `You wrote ${meWords} words vs. her ${herWords}. Writing much longer blocks than she sends makes the thread feel tilted and removes natural space.`
+      detail: `You wrote ${meWords} word${meWords === 1 ? '' : 's'} vs. her ${herWords}. Writing much longer blocks than she sends makes the thread feel tilted and removes natural space.`
     });
-  } else if (investmentRatio >= 0.65 && investmentRatio <= 1.55 && safeMsgs.length >= 2) {
+  } else if (investmentRatio >= 0.65 && investmentRatio <= 1.55 && hasBothSides) {
     signals.push({
       tone: 'good',
       title: `Balanced word rhythm (${investmentRatio}x ratio)`,
@@ -196,7 +222,6 @@ export function analyzeConversation(messages = [], context = '') {
     });
   }
 
-  // Pick dominant pillar, next move, lesson, and simulator
   let primaryPillar = 'moments';
   let headline = 'Balanced foundation—time to add a distinct 1-on-1 spark.';
   let nextMove = 'Keep your own rhythm warm, skip generic check-ins, and propose one specific, fun 1-on-1 plan you genuinely want to do.';
@@ -292,15 +317,21 @@ function tryExtractJson(text) {
   const candidate = fenced ? fenced[1].trim() : trimmed;
   try {
     const parsed = JSON.parse(candidate);
-    if (parsed && typeof parsed === 'object' && (parsed.subtext || parsed.nextMove)) {
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed) && (typeof parsed.subtext === 'string' || typeof parsed.nextMove === 'string')) {
       return {
-        subtext: String(parsed.subtext || ''),
-        workingAndLeaks: String(parsed.workingAndLeaks || ''),
-        nextMove: String(parsed.nextMove || ''),
+        subtext: typeof parsed.subtext === 'string' ? parsed.subtext : '',
+        workingAndLeaks: typeof parsed.workingAndLeaks === 'string' ? parsed.workingAndLeaks : '',
+        nextMove: typeof parsed.nextMove === 'string' ? parsed.nextMove : '',
         replies: Array.isArray(parsed.replies)
           ? parsed.replies
-              .filter((r) => r && r.text)
-              .map((r) => ({ label: String(r.label || 'Option'), text: String(r.text) }))
+              .map((r) => {
+                if (typeof r === 'string' && r.trim()) return { label: 'Option', text: r.trim() };
+                if (r && typeof r === 'object' && typeof r.text === 'string' && r.text.trim()) {
+                  return { label: typeof r.label === 'string' && r.label.trim() ? r.label.trim() : 'Option', text: r.text.trim() };
+                }
+                return null;
+              })
+              .filter(Boolean)
           : []
       };
     }
@@ -317,7 +348,8 @@ export async function runLiveAiReview({
   messages = [],
   analysis = null,
   context = '',
-  fetchImpl = globalThis.fetch
+  fetchImpl = globalThis.fetch,
+  timeoutMs = 25000
 }) {
   const key = String(apiKey || '').trim();
   if (!key) {
@@ -337,12 +369,15 @@ export async function runLiveAiReview({
     '{"subtext":"...","workingAndLeaks":"...","nextMove":"...","replies":[{"label":"...","text":"..."}]}'
   ].join('\n');
 
+  const controller = typeof AbortController === 'function' ? new AbortController() : null;
+  const timer = controller && timeoutMs > 0 ? setTimeout(() => controller.abort(), timeoutMs) : null;
+
   try {
     let rawModelText = '';
 
     if (provider === 'openai') {
-      const chosenModel = (model || 'gpt-4o-mini').trim();
-      const res = await fetchImpl('https://api.openai.com/v1/chat/completions', {
+      const chosenModel = (typeof model === 'string' ? model.trim() : '') || 'gpt-4o-mini';
+      const opts = {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -356,29 +391,33 @@ export async function runLiveAiReview({
             { role: 'user', content: prompt }
           ]
         })
-      });
+      };
+      if (controller) opts.signal = controller.signal;
+      const res = await fetchImpl('https://api.openai.com/v1/chat/completions', opts);
 
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
-        const msg = data?.error?.message || `HTTP ${res.status} from OpenAI`;
+        const msg = redactSecret(data?.error?.message || `HTTP ${res.status} from OpenAI`, key);
         return { ok: false, error: `OpenAI error (${res.status}): ${msg}` };
       }
       rawModelText = data?.choices?.[0]?.message?.content || '';
     } else {
-      const chosenModel = (model || 'gemini-2.5-flash').trim();
+      const chosenModel = (typeof model === 'string' ? model.trim() : '') || 'gemini-2.5-flash';
       const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(chosenModel)}:generateContent?key=${encodeURIComponent(key)}`;
-      const res = await fetchImpl(url, {
+      const opts = {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           contents: [{ role: 'user', parts: [{ text: prompt }] }],
           generationConfig: { temperature: 0.6 }
         })
-      });
+      };
+      if (controller) opts.signal = controller.signal;
+      const res = await fetchImpl(url, opts);
 
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
-        const msg = data?.error?.message || `HTTP ${res.status} from Gemini`;
+        const msg = redactSecret(data?.error?.message || `HTTP ${res.status} from Gemini`, key);
         return { ok: false, error: `Gemini error (${res.status}): ${msg}` };
       }
       rawModelText = data?.candidates?.[0]?.content?.parts?.map((p) => p.text || '').join('\n') || '';
@@ -394,9 +433,14 @@ export async function runLiveAiReview({
     }
     return { ok: true, rawText: rawModelText.trim() };
   } catch (err) {
+    const safeMsg = err?.name === 'AbortError'
+      ? 'Request timed out'
+      : redactSecret(err?.message || 'request failed', key);
     return {
       ok: false,
-      error: `Network or CORS error calling ${provider}: ${err?.message || 'request failed'}. You can still use the 1-click Copy Coach Prompt button above.`
+      error: `Network or CORS error calling ${provider}: ${safeMsg}. You can still use the 1-click Copy Coach Prompt button above.`
     };
+  } finally {
+    if (timer) clearTimeout(timer);
   }
 }
