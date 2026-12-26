@@ -1298,27 +1298,24 @@ export const RAPID_FIRE_CARDS = [
 export const SAMPLE_THREADS = [
   {
     id: 'sample-fizzle',
-    title: 'Sample 1: Over-Investing & Fizzle',
-    context: 'Texted after hanging out on Saturday; feels like I am carrying the chat.',
-    raw: `Yesterday 8:14 PM
-Me: Hey!! Had such a good time Saturday, hope your week started off great!
-Delivered
-Her: Thanks yeah it was fun!
-Me: Also I was thinking we should totally try that ramen spot sometime this week if you want, no worries if you're super busy though! Totally fine if not
-Me: What does your week look like?
-Me: Oh also did you finish that show you were watching?
-Read 9:40 PM
-Her: haha yeah it was pretty good`
+    title: 'Sample 1: Full Multi-Day Thread (Fizzle)',
+    context: 'Hung out Saturday; felt warm at first, then cooled off when I followed up.',
+    raw: `[12/18/26, 7:10:00 PM] Me: Hey!! Had such a good time Saturday, hope your week started off great!
+[12/18/26, 7:18:00 PM] Her: Thanks!! Honestly I had so much fun too, still laughing about that trivia round 😂
+[12/18/26, 7:22:00 PM] Me: Right?? We should totally try that ramen spot sometime this week if you want, no worries if you're super busy though! Totally fine if not
+[12/18/26, 7:35:00 PM] Her: Haha yeah that ramen place is great!
+[12/19/26, 8:05:00 PM] Me: What does your week look like?
+[12/19/26, 8:20:00 PM] Me: Oh also did you finish that show you were watching?
+[12/19/26, 10:40:00 PM] Her: haha yeah it was pretty good`
   },
   {
     id: 'sample-warm',
     title: 'Sample 2: Warm & Balanced Pull',
     context: 'Playful banter mid-week after a coffee walk.',
-    raw: `Today 5:12 PM
-Her: Walked past that coffee shop and immediately thought of your terrible latte art review 😂
-Me: Hey I stand by my 4/10 rating. Are you defending burnt foam right now?
-Her: Haha okay fair, maybe a 5/10. What are you up to this weekend?
-Me: Hitting a trail Saturday morning with Jake, then free Sunday afternoon—want to go prove me wrong at that bakery on 4th around 2?
-Her: Ooh yes, Sunday at 2 is a deal!`
+    raw: `[12/20/26, 5:12:00 PM] Her: Walked past that coffee shop and immediately thought of your terrible latte art review 😂
+[12/20/26, 5:28:00 PM] Me: Hey I stand by my 4/10 rating. Are you defending burnt foam right now?
+[12/20/26, 5:33:00 PM] Her: Haha okay fair, maybe a 5/10. What are you up to this weekend?
+[12/20/26, 5:45:00 PM] Me: Hitting a trail Saturday morning with Jake, then free Sunday afternoon—want to go prove me wrong at that bakery on 4th around 2?
+[12/20/26, 5:50:00 PM] Her: Ooh yes, Sunday at 2 is a deal!`
   }
 ];

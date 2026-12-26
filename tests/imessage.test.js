@@ -2,9 +2,12 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   parseIMessageText,
+  parseChatFile,
   analyzeConversation,
+  buildFullChatReport,
   buildCoachPrompt,
-  runLiveAiReview
+  runLiveAiReview,
+  askChatFollowUp
 } from '../src/imessage.js';
 
 test('parseIMessageText strips iMessage timestamps/receipts and parses labeled or alternating lines', () => {
@@ -194,4 +197,115 @@ test('runLiveAiReview redacts API key from network errors and falls back cleanly
   assert.equal(netFail.ok, false);
   assert.match(calledUrl, /gemini-2\.5-flash/);
   assert.equal(netFail.error.includes(secret), false, 'API key must never appear in UI error');
+});
+
+test('parseChatFile parses WhatsApp timestamped .txt and iMessage .csv exports with timestamps', () => {
+  const waTxt = [
+    '[12/20/26, 8:00:00 PM] Me: Hey! Still up for coffee?',
+    '[12/20/26, 8:15:00 PM] Maya: Yes! Let us go to the spot on 4th.',
+    '[12/22/26, 1:00:00 PM] Maya: Still thinking about that croissant!'
+  ].join('\n');
+  const wa = parseChatFile(waTxt, 'chat.txt');
+  assert.equal(wa.messages.length, 3);
+  assert.deepEqual(wa.messages.map((m) => m.sender), ['me', 'her', 'her']);
+  assert.ok(typeof wa.messages[0].timestampMs === 'number');
+  assert.ok(wa.messages[2].timestampMs > wa.messages[1].timestampMs);
+
+  const csv = [
+    'Date,Sender,Message',
+    '2026-12-20 18:00:00,Me,"Hey, want to grab tacos Thursday?"',
+    '2026-12-20 18:12:00,Her,"Ooh yes, Thursday works!"'
+  ].join('\n');
+  const parsedCsv = parseChatFile(csv, 'imessage_export.csv');
+  assert.equal(parsedCsv.detectedFormat, 'csv');
+  assert.equal(parsedCsv.messages.length, 2);
+  assert.equal(parsedCsv.messages[0].text, 'Hey, want to grab tacos Thursday?');
+  assert.equal(parsedCsv.messages[1].sender, 'her');
+});
+
+test('buildFullChatReport produces Your Half, Her Half, quoted receipts, initiation count, vibe shift phases, and tone modes', () => {
+  const msgs = [
+    { sender: 'me', text: 'Hey! Still up for coffee this week?', timestampMs: Date.parse('2026-12-18T18:00:00Z') },
+    { sender: 'her', text: 'Ooh yes!! I have been craving that bakery coffee so much! What day works for you?', timestampMs: Date.parse('2026-12-18T18:10:00Z') },
+    { sender: 'me', text: 'How about Saturday morning at 10? No worries if not though!', timestampMs: Date.parse('2026-12-18T18:14:00Z') },
+    { sender: 'her', text: 'Saturday at 10 sounds great!', timestampMs: Date.parse('2026-12-18T18:20:00Z') },
+    { sender: 'me', text: 'Hey just checking if we are still on for coffee tomorrow?', timestampMs: Date.parse('2026-12-19T18:00:00Z') },
+    { sender: 'me', text: 'Totally fine if you are busy!', timestampMs: Date.parse('2026-12-19T18:30:00Z') },
+    { sender: 'her', text: 'haha yeah', timestampMs: Date.parse('2026-12-19T22:00:00Z') }
+  ];
+  const analysis = analyzeConversation(msgs);
+  const calmReport = buildFullChatReport(msgs, analysis, { mode: 'calm' });
+  const candidReport = buildFullChatReport(msgs, analysis, { mode: 'candid' });
+
+  assert.equal(calmReport.share.meMsgPct + calmReport.share.herMsgPct, 100);
+  assert.equal(calmReport.initiation.hasTimestamps, true);
+  assert.equal(calmReport.initiation.meSessions, 2);
+  assert.equal(calmReport.initiation.herSessions, 0);
+  assert.ok(calmReport.yourHalf.archetype && calmReport.yourHalf.receipts.length >= 1);
+  assert.ok(calmReport.herHalf.archetype && calmReport.herHalf.receipts.length >= 1);
+  assert.equal(calmReport.timeline.phases.length, 3);
+  assert.equal(calmReport.timeline.trend, 'cooling_off');
+  assert.ok(calmReport.sharedWords.includes('coffee'));
+  assert.ok(calmReport.verdict.call && calmReport.verdict.alternativeRead);
+  assert.notEqual(calmReport.yourHalf.summary, candidReport.yourHalf.summary);
+});
+
+test('runLiveAiReview supports screenshot-only vision input and candid mode, and askChatFollowUp answers questions safely', async () => {
+  const secret = 'AIzaTestSecret999';
+  let capturedBody = null;
+  const imgOnly = await runLiveAiReview({
+    provider: 'gemini',
+    model: 'gemini-2.5-flash',
+    apiKey: secret,
+    messages: [],
+    images: [{ mimeType: 'image/png', base64: 'AAAA', name: 'shot1.png' }],
+    mode: 'candid',
+    fetchImpl: async (_url, opts) => {
+      capturedBody = JSON.parse(opts.body);
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          candidates: [{
+            content: {
+              parts: [{
+                text: JSON.stringify({
+                  verdict: 'She is warm when you are playful, cooler when you hedge.',
+                  yourHalf: 'You double-texted right after a good joke.',
+                  herHalf: 'She laughs and asks back when the vibe is light.',
+                  vibeShift: 'Warmed up mid-thread then dipped at the end.',
+                  receipts: [{ quote: 'No worries if not', note: 'Classic confidence leak.' }],
+                  alternativeRead: 'She may simply have been busy at work that evening.',
+                  nextMove: 'Give it 48 hours, then pitch one concrete plan.',
+                  replies: [{ label: 'Clean & Light', text: 'Tacos Thursday at 6:30?' }]
+                })
+              }]
+            }
+          }]
+        })
+      };
+    }
+  });
+
+  assert.equal(imgOnly.ok, true);
+  assert.ok(capturedBody.contents[0].parts.some((p) => p.inline_data && p.inline_data.data === 'AAAA'));
+  assert.equal(imgOnly.sections.verdict, 'She is warm when you are playful, cooler when you hedge.');
+  assert.equal(imgOnly.sections.receipts.length, 1);
+  assert.ok(imgOnly.sections.alternativeRead);
+
+  const qa = await askChatFollowUp({
+    provider: 'openai',
+    model: 'gpt-4o-mini',
+    apiKey: 'sk-test',
+    messages: [{ sender: 'her', text: 'been a crazy week' }],
+    question: 'Should I reply tonight or wait?',
+    mode: 'candid',
+    fetchImpl: async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({ choices: [{ message: { content: 'Wait until tomorrow and keep it light.' } }] })
+    })
+  });
+  assert.equal(qa.ok, true);
+  assert.match(qa.answer, /Wait until tomorrow/);
 });

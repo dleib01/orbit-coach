@@ -20,9 +20,12 @@ import {
 import { getSceneSvg } from './svg-art.js';
 import {
   parseIMessageText,
+  parseChatFile,
   analyzeConversation,
+  buildFullChatReport,
   buildCoachPrompt,
-  runLiveAiReview
+  runLiveAiReview,
+  askChatFollowUp
 } from './imessage.js';
 
 export function escapeHtml(str) {
@@ -121,10 +124,18 @@ export function initApp(rootEl) {
   let reviewContext = '';
   let reviewMessages = [];
   let reviewAnalysis = null;
+  let reviewReport = null;
+  let reviewMode = 'calm'; // 'calm' | 'candid'
+  let reviewImages = []; // [{ mimeType, base64, name, previewUrl }]
+  let reviewShowAllBubbles = false;
   let reviewAiOpen = Boolean(state.aiSettings.apiKey);
   let reviewAiLoading = false;
   let reviewAiResult = null;
   let reviewAiReqSeq = 0;
+  let reviewQaHistory = [];
+  let reviewQaDraft = '';
+  let reviewQaLoading = false;
+  let reviewQaError = '';
   let aiDraftModel = state.aiSettings.model;
   let aiDraftKey = state.aiSettings.apiKey;
   let reviewNewBubbleText = '';
@@ -210,6 +221,9 @@ export function initApp(rootEl) {
 
   function recomputeReview() {
     reviewAnalysis = reviewMessages.length ? analyzeConversation(reviewMessages, reviewContext) : null;
+    reviewReport = reviewMessages.length
+      ? buildFullChatReport(reviewMessages, reviewAnalysis, { mode: reviewMode, context: reviewContext })
+      : null;
   }
 
   function renderToday() {
@@ -816,29 +830,72 @@ export function initApp(rootEl) {
 
   function renderReview() {
     const a = reviewAnalysis;
+    const r = reviewReport;
+    const hasInput = reviewMessages.length > 0 || reviewImages.length > 0;
     const totalWords = a ? Math.max(1, a.counts.meWords + a.counts.herWords) : 1;
     const mePct = a ? Math.round((a.counts.meWords / totalWords) * 100) : 50;
     const herPct = 100 - mePct;
+    const visibleBubbles = reviewShowAllBubbles ? reviewMessages : reviewMessages.slice(-24);
+    const hiddenCount = reviewMessages.length - visibleBubbles.length;
+
+    const trendLabel = r
+      ? r.timeline.trend === 'warming_up'
+        ? { text: 'Warming Up', cls: 'pill-success' }
+        : r.timeline.trend === 'cooling_off'
+          ? { text: 'Cooling Off', cls: 'pill-warn' }
+          : r.timeline.trend === 'steady'
+            ? { text: 'Steady Vibe', cls: '' }
+            : { text: 'Short Snippet', cls: '' }
+      : null;
 
     return `
       <div class="view-stack">
-        <div>
-          <h1 class="h1">iMessage Convo Review</h1>
-          <p class="muted small" style="margin:4px 0 0;">Paste a real text thread for instant, 100% on-device pattern direction—plus optional live AI subtext feedback with your own key.</p>
+        <div class="section-head">
+          <div>
+            <h1 class="h1">1-on-1 Chat Report</h1>
+            <p class="muted small" style="margin:4px 0 0;">Paste texts, drop a <code>.txt</code>/<code>.csv</code> export, or attach iMessage screenshots for a receipt-backed read on what's really going on.</p>
+          </div>
+          <div class="mode-toggle" role="group" aria-label="Report tone">
+            <button class="mode-btn ${reviewMode === 'calm' ? 'active' : ''}" data-action="set-review-mode" data-mode="calm">Calm Coach</button>
+            <button class="mode-btn ${reviewMode === 'candid' ? 'active' : ''}" data-action="set-review-mode" data-mode="candid">Candid Mode</button>
+          </div>
         </div>
 
         <div class="card">
           <div class="row-between" style="flex-wrap:wrap; margin-bottom:10px;">
-            <strong class="small">1. Paste iMessage Thread</strong>
+            <strong class="small">1. Add Your 1-on-1 Chat</strong>
             <div class="row-wrap">
               ${SAMPLE_THREADS.map((s) => `
                 <button class="btn btn-sm" data-action="load-sample" data-id="${escapeHtml(s.id)}">${escapeHtml(s.title)}</button>
               `).join('')}
-              ${reviewRawText || reviewMessages.length ? '<button class="btn btn-ghost btn-sm" data-action="clear-review">Clear</button>' : ''}
+              ${reviewRawText || reviewMessages.length || reviewImages.length ? '<button class="btn btn-ghost btn-sm" data-action="clear-review">Clear</button>' : ''}
             </div>
           </div>
 
-          <textarea id="review-raw-input" class="textarea" placeholder="Paste your iMessage thread here (e.g. Me: ... / Her: ..., or raw copied text—timestamps & Delivered/Read receipts are stripped automatically)...">${escapeHtml(reviewRawText)}</textarea>
+          <textarea id="review-raw-input" class="textarea" placeholder="Paste iMessage or WhatsApp texts here (supports Me:/Her:, names, timestamps—Delivered/Read receipts are stripped automatically)...">${escapeHtml(reviewRawText)}</textarea>
+
+          <div class="row-wrap" style="margin-top:10px;">
+            <label class="btn btn-sm file-label">
+              <span>Upload .txt / .csv Export</span>
+              <input id="review-file-input" type="file" accept=".txt,.csv,text/plain,text/csv" style="display:none;" />
+            </label>
+            <label class="btn btn-sm file-label">
+              <span>Attach Screenshots (AI Vision)</span>
+              <input id="review-img-input" type="file" accept="image/*" multiple style="display:none;" />
+            </label>
+            <span class="xs muted">Up to 6 screenshots · stays in browser memory only</span>
+          </div>
+
+          ${reviewImages.length ? `
+            <div class="thumb-strip">
+              ${reviewImages.map((img, idx) => `
+                <div class="thumb-item">
+                  <img src="${img.previewUrl}" alt="${escapeHtml(img.name || 'Chat screenshot')}" />
+                  <button class="thumb-remove" data-action="del-review-img" data-idx="${idx}" aria-label="Remove screenshot">✕</button>
+                </div>
+              `).join('')}
+            </div>
+          ` : ''}
 
           <div style="margin-top:10px;">
             <label class="xs muted" for="review-context-input" style="display:block; margin-bottom:4px;">Optional 1-line context (e.g., "Hung out Saturday, haven't texted since Monday")</label>
@@ -846,8 +903,8 @@ export function initApp(rootEl) {
           </div>
 
           <div class="row-wrap" style="margin-top:12px;">
-            <button class="btn btn-primary" data-action="parse-review">Analyze Thread Locally</button>
-            <span class="xs muted">Raw texts stay in memory only—never auto-saved.</span>
+            <button class="btn btn-primary" data-action="parse-review">Build Full Report</button>
+            <span class="xs muted">100% private on-device · raw texts never auto-saved</span>
           </div>
         </div>
 
@@ -858,19 +915,24 @@ export function initApp(rootEl) {
                 <h3 class="h3">2. Parsed Thread (${reviewMessages.length} messages)</h3>
                 <p class="xs muted" style="margin:2px 0 0;">Tap any bubble to flip <strong>Me ↔ Her</strong> if the parser guessed wrong.</p>
               </div>
+              ${hiddenCount > 0 ? `<button class="btn btn-ghost btn-sm" data-action="toggle-all-bubbles">Show all ${reviewMessages.length}</button>` : reviewShowAllBubbles && reviewMessages.length > 24 ? '<button class="btn btn-ghost btn-sm" data-action="toggle-all-bubbles">Show recent 24</button>' : ''}
             </div>
 
             <div class="thread-box">
-              ${reviewMessages.map((m, idx) => `
-                <div class="bubble-row ${m.sender === 'me' ? 'me' : 'her'}">
-                  <span class="xs muted" style="margin:0 4px 2px;">${m.sender === 'me' ? 'Me' : 'Her'}</span>
-                  <div class="bubble-interactive">
-                    ${m.sender === 'me' ? `<button class="bubble-del" title="Remove bubble" data-action="del-bubble" data-idx="${idx}">✕</button>` : ''}
-                    <button class="bubble" data-action="flip-bubble" data-idx="${idx}" title="Click to flip sender">${escapeHtml(m.text)}</button>
-                    ${m.sender === 'her' ? `<button class="bubble-del" title="Remove bubble" data-action="del-bubble" data-idx="${idx}">✕</button>` : ''}
+              ${hiddenCount > 0 ? `<div class="xs muted" style="text-align:center; padding:4px 0;">… ${hiddenCount} earlier messages included in report …</div>` : ''}
+              ${visibleBubbles.map((m, localIdx) => {
+                const idx = hiddenCount + localIdx;
+                return `
+                  <div class="bubble-row ${m.sender === 'me' ? 'me' : 'her'}">
+                    <span class="xs muted" style="margin:0 4px 2px;">${m.sender === 'me' ? 'Me' : 'Her'}</span>
+                    <div class="bubble-interactive">
+                      ${m.sender === 'me' ? `<button class="bubble-del" aria-label="Remove bubble" title="Remove bubble" data-action="del-bubble" data-idx="${idx}">✕</button>` : ''}
+                      <button class="bubble" data-action="flip-bubble" data-idx="${idx}" title="Click to flip sender">${escapeHtml(m.text)}</button>
+                      ${m.sender === 'her' ? `<button class="bubble-del" aria-label="Remove bubble" title="Remove bubble" data-action="del-bubble" data-idx="${idx}">✕</button>` : ''}
+                    </div>
                   </div>
-                </div>
-              `).join('')}
+                `;
+              }).join('')}
             </div>
 
             <div class="row" style="margin-top:12px; flex-wrap:wrap;">
@@ -884,40 +946,114 @@ export function initApp(rootEl) {
           </div>
         ` : ''}
 
-        ${a ? `
+        ${a && r ? `
           <div class="card card-hero">
             <div class="row-between" style="flex-wrap:wrap;">
-              <span class="pill pill-accent">On-Device Pattern Direction</span>
-              <span class="pill">${escapeHtml(PILLAR_META[a.primaryPillar].title)}</span>
+              <span class="pill pill-accent">${reviewMode === 'candid' ? 'Candid Verdict · What\'s Really Going On' : 'On-Device Verdict · What\'s Really Going On'}</span>
+              <span class="pill">Confidence: ${escapeHtml(r.verdict.confidence)}</span>
             </div>
-            <h2 class="h2" style="margin-top:10px;">${escapeHtml(a.headline)}</h2>
-            <p class="small" style="margin:8px 0 14px;"><strong>Next Move:</strong> ${escapeHtml(a.nextMove)}</p>
+            <h2 class="h2" style="margin-top:10px; line-height:1.35;">${escapeHtml(r.verdict.call)}</h2>
+            <p class="small" style="margin:8px 0 12px;"><strong>Next Move:</strong> ${escapeHtml(a.nextMove)}</p>
+
+            <div class="grid-2" style="margin-bottom:14px;">
+              <div class="card-soft">
+                <div class="xs muted" style="font-weight:700; text-transform:uppercase;">Strongest Alternative Read</div>
+                <p class="xs muted" style="margin:4px 0 0;">${escapeHtml(r.verdict.alternativeRead)}</p>
+              </div>
+              <div class="card-soft">
+                <div class="xs muted" style="font-weight:700; text-transform:uppercase;">What Confirms It</div>
+                <p class="xs muted" style="margin:4px 0 0;">${escapeHtml(r.verdict.whatConfirms)}</p>
+              </div>
+            </div>
 
             <div class="grid-2" style="margin-bottom:14px;">
               <div class="card-soft">
                 <div class="row-between xs" style="margin-bottom:6px;">
-                  <strong>Word Investment (Me vs. Her)</strong>
-                  <span>${a.counts.meWords}w / ${a.counts.herWords}w (${a.investmentRatio}x)</span>
+                  <strong>Message & Word Split</strong>
+                  <span>${r.share.meMsgPct}% you · ${r.share.herMsgPct}% her</span>
                 </div>
                 <div class="ratio-bar">
                   <div class="ratio-me" style="width:${mePct}%;"></div>
                   <div class="ratio-her" style="width:${herPct}%;"></div>
                 </div>
                 <div class="row-between xs muted" style="margin-top:5px;">
-                  <span>Me: ${a.counts.meMsgs} msgs · ${a.counts.meQuestions} ?</span>
-                  <span>Her: ${a.counts.herMsgs} msgs · ${a.counts.herQuestions} ?</span>
+                  <span>Me: ${a.counts.meWords}w (${a.counts.meQuestions} ?)</span>
+                  <span>Her: ${a.counts.herWords}w (${a.counts.herQuestions} ?)</span>
                 </div>
               </div>
 
               <div class="card-soft">
-                <div class="xs muted" style="font-weight:700; margin-bottom:6px;">Quick Signals</div>
+                <div class="xs muted" style="font-weight:700; margin-bottom:6px;">Initiation & Rhythm Receipts</div>
                 <div class="row-wrap">
+                  <span class="pill">Openers: ${r.initiation.meSessions} you / ${r.initiation.herSessions} her</span>
+                  ${r.replyTempo.avgMeReplyMin !== null && r.replyTempo.avgHerReplyMin !== null ? `<span class="pill">Avg reply: ${r.replyTempo.avgMeReplyMin}m / ${r.replyTempo.avgHerReplyMin}m</span>` : ''}
                   <span class="pill ${a.maxDoubleTextStreak >= 2 ? 'pill-warn' : 'pill-success'}">Max Streak: ${a.maxDoubleTextStreak}</span>
-                  <span class="pill ${a.hedgingHits.length ? 'pill-warn' : 'pill-success'}">Hedging: ${a.hedgingHits.length}</span>
-                  <span class="pill ${a.endingState === 'high_note' ? 'pill-success' : 'pill-warn'}">End: ${escapeHtml(a.endingState.replace('_', ' '))}</span>
+                </div>
+                ${r.sharedWords.length ? `<div class="xs muted" style="margin-top:6px;">Shared words: <strong>${escapeHtml(r.sharedWords.join(', '))}</strong></div>` : ''}
+              </div>
+            </div>
+
+            <div class="grid-2" style="margin-bottom:14px;">
+              <div class="card" style="padding:14px;">
+                <div class="row-between" style="margin-bottom:6px;">
+                  <span class="xs muted" style="font-weight:700; text-transform:uppercase;">Your Half</span>
+                  <span class="pill pill-accent">${escapeHtml(r.yourHalf.archetype)}</span>
+                </div>
+                <p class="small" style="margin:6px 0 10px;">${escapeHtml(r.yourHalf.summary)}</p>
+                <div style="display:flex; flex-direction:column; gap:8px;">
+                  ${r.yourHalf.receipts.map((rec) => `
+                    <div class="receipt-quote">
+                      <div>"${escapeHtml(rec.quote)}"</div>
+                      <div class="xs muted" style="margin-top:3px;">${escapeHtml(rec.note)}</div>
+                    </div>
+                  `).join('')}
+                </div>
+              </div>
+
+              <div class="card" style="padding:14px;">
+                <div class="row-between" style="margin-bottom:6px;">
+                  <span class="xs muted" style="font-weight:700; text-transform:uppercase;">Her Half</span>
+                  <span class="pill pill-success">${escapeHtml(r.herHalf.archetype)}</span>
+                </div>
+                <p class="small" style="margin:6px 0 10px;">${escapeHtml(r.herHalf.summary)}</p>
+                <div style="display:flex; flex-direction:column; gap:8px;">
+                  ${r.herHalf.receipts.map((rec) => `
+                    <div class="receipt-quote her">
+                      <div>"${escapeHtml(rec.quote)}"</div>
+                      <div class="xs muted" style="margin-top:3px;">${escapeHtml(rec.note)}</div>
+                    </div>
+                  `).join('')}
                 </div>
               </div>
             </div>
+
+            ${r.timeline.phases.length ? `
+              <div class="card-soft" style="margin-bottom:14px;">
+                <div class="row-between" style="flex-wrap:wrap; margin-bottom:10px;">
+                  <strong class="small">Vibe Shift Over Time (Her Warmth)</strong>
+                  <span class="pill ${trendLabel.cls}">${trendLabel.text}</span>
+                </div>
+                <div class="phase-grid">
+                  ${r.timeline.phases.map((p) => `
+                    <div class="card" style="padding:10px 12px;">
+                      <div class="row-between xs" style="margin-bottom:5px;">
+                        <strong>${escapeHtml(p.label)}</strong>
+                        <span class="muted">${p.herWarmth}/100</span>
+                      </div>
+                      <div class="progress-track" style="margin-bottom:6px;">
+                        <div class="progress-fill ${p.herWarmth >= 60 ? 'good' : p.herWarmth >= 38 ? 'warn' : ''}" style="width:${p.herWarmth}%;"></div>
+                      </div>
+                      <div class="xs muted">"${escapeHtml(p.sample)}"</div>
+                    </div>
+                  `).join('')}
+                </div>
+                ${r.timeline.turningPoint ? `
+                  <div class="xs muted" style="margin-top:10px;">
+                    <strong>Turning point (${escapeHtml(r.timeline.turningPoint.direction)}):</strong> "${escapeHtml(r.timeline.turningPoint.quote)}" — ${escapeHtml(r.timeline.turningPoint.note)}
+                  </div>
+                ` : ''}
+              </div>
+            ` : ''}
 
             <div style="display:flex; flex-direction:column; gap:8px; margin-bottom:14px;">
               ${a.signals.map((s) => `
@@ -931,16 +1067,18 @@ export function initApp(rootEl) {
             <div class="row-wrap">
               <button class="btn btn-primary btn-sm" data-action="open-lesson" data-id="${escapeHtml(a.recommendedLessonId)}">Open Matching Lesson</button>
               <button class="btn btn-sm" data-action="open-sim" data-id="${escapeHtml(a.recommendedSimId)}">Practice Matching Sim</button>
-              <button class="btn btn-sm" data-action="copy-coach-prompt">Copy Coach Prompt</button>
+              <button class="btn btn-sm" data-action="copy-coach-prompt">Copy Full Report Prompt</button>
               <button class="btn btn-ghost btn-sm" data-action="save-review-summary">Save Summary</button>
             </div>
           </div>
+        ` : ''}
 
+        ${hasInput ? `
           <div class="card">
             <div class="row-between" style="flex-wrap:wrap;">
               <div>
-                <h3 class="h3">Optional: Live AI Tone & Subtext Read (BYOK)</h3>
-                <p class="xs muted" style="margin:3px 0 0;">Bring your own Gemini or OpenAI API key for nuanced subtext, humor, and reply options. Key stays only in your browser.</p>
+                <h3 class="h3">Optional: Live AI Deep Report & Screenshot Reader (BYOK)</h3>
+                <p class="xs muted" style="margin:3px 0 0;">Bring your own Gemini or OpenAI API key to read uploaded screenshots, unpack nuanced subtext in <strong>${reviewMode === 'candid' ? 'Candid Mode' : 'Calm Coach'}</strong> voice, and ask follow-up questions.</p>
               </div>
               <button class="btn btn-sm" data-action="toggle-ai-panel">${reviewAiOpen ? 'Hide Settings' : 'Configure Key'}</button>
             </div>
@@ -951,8 +1089,8 @@ export function initApp(rootEl) {
                   <div>
                     <label class="xs muted" for="ai-provider-select" style="display:block; margin-bottom:4px;">Provider</label>
                     <select id="ai-provider-select" class="select">
-                      <option value="gemini" ${state.aiSettings.provider === 'gemini' ? 'selected' : ''}>Google Gemini (direct browser API)</option>
-                      <option value="openai" ${state.aiSettings.provider === 'openai' ? 'selected' : ''}>OpenAI</option>
+                      <option value="gemini" ${state.aiSettings.provider === 'gemini' ? 'selected' : ''}>Google Gemini (direct browser API + vision)</option>
+                      <option value="openai" ${state.aiSettings.provider === 'openai' ? 'selected' : ''}>OpenAI (chat + vision)</option>
                     </select>
                   </div>
                   <div>
@@ -972,7 +1110,7 @@ export function initApp(rootEl) {
 
             <div class="row-wrap" style="margin-top:12px;">
               <button class="btn btn-primary" data-action="run-live-ai" ${reviewAiLoading ? 'disabled' : ''}>
-                ${reviewAiLoading ? 'Reading Subtext...' : 'Run Live AI Deep Read'}
+                ${reviewAiLoading ? 'Writing Full AI Report...' : `Generate ${reviewMode === 'candid' ? 'Candid' : 'Calm'} AI Report${reviewImages.length ? ` (${reviewImages.length} img)` : ''}`}
               </button>
               <span class="xs muted">Direct browser call · zero third-party proxy</span>
             </div>
@@ -982,26 +1120,59 @@ export function initApp(rootEl) {
                 reviewAiResult.sections ? `
                   <div style="display:flex; flex-direction:column; gap:10px; margin-top:14px;">
                     <div class="card-soft">
-                      <strong class="xs muted" style="text-transform:uppercase;">1. Honest Subtext & Vibe Read</strong>
-                      <p class="small" style="margin:5px 0 0;">${escapeHtml(reviewAiResult.sections.subtext)}</p>
+                      <strong class="xs muted" style="text-transform:uppercase;">1. What's Really Going On</strong>
+                      <p class="small" style="margin:5px 0 0;">${escapeHtml(reviewAiResult.sections.verdict || reviewAiResult.sections.subtext)}</p>
                     </div>
-                    <div class="card-soft">
-                      <strong class="xs muted" style="text-transform:uppercase;">2. What's Working vs. What's Leaking Pull</strong>
-                      <p class="small" style="margin:5px 0 0;">${escapeHtml(reviewAiResult.sections.workingAndLeaks)}</p>
+                    <div class="grid-2">
+                      <div class="card-soft">
+                        <strong class="xs muted" style="text-transform:uppercase;">2. Your Half</strong>
+                        <p class="small" style="margin:5px 0 0;">${escapeHtml(reviewAiResult.sections.yourHalf || reviewAiResult.sections.workingAndLeaks)}</p>
+                      </div>
+                      ${reviewAiResult.sections.herHalf ? `
+                        <div class="card-soft">
+                          <strong class="xs muted" style="text-transform:uppercase;">3. Her Half</strong>
+                          <p class="small" style="margin:5px 0 0;">${escapeHtml(reviewAiResult.sections.herHalf)}</p>
+                        </div>
+                      ` : ''}
                     </div>
+                    ${reviewAiResult.sections.vibeShift ? `
+                      <div class="card-soft">
+                        <strong class="xs muted" style="text-transform:uppercase;">Vibe Shift Over Time</strong>
+                        <p class="small" style="margin:5px 0 0;">${escapeHtml(reviewAiResult.sections.vibeShift)}</p>
+                      </div>
+                    ` : ''}
+                    ${reviewAiResult.sections.receipts && reviewAiResult.sections.receipts.length ? `
+                      <div class="card-soft">
+                        <strong class="xs muted" style="text-transform:uppercase;">Receipts From The Chat</strong>
+                        <div style="display:flex; flex-direction:column; gap:8px; margin-top:8px;">
+                          ${reviewAiResult.sections.receipts.map((rec) => `
+                            <div class="receipt-quote">
+                              <div>"${escapeHtml(rec.quote)}"</div>
+                              ${rec.note ? `<div class="xs muted" style="margin-top:3px;">${escapeHtml(rec.note)}</div>` : ''}
+                            </div>
+                          `).join('')}
+                        </div>
+                      </div>
+                    ` : ''}
+                    ${reviewAiResult.sections.alternativeRead ? `
+                      <div class="card-soft">
+                        <strong class="xs muted" style="text-transform:uppercase;">Strongest Alternative Explanation</strong>
+                        <p class="small" style="margin:5px 0 0;">${escapeHtml(reviewAiResult.sections.alternativeRead)}</p>
+                      </div>
+                    ` : ''}
                     <div class="card-soft">
-                      <strong class="xs muted" style="text-transform:uppercase;">3. Best Next Move</strong>
+                      <strong class="xs muted" style="text-transform:uppercase;">Best Next Move</strong>
                       <p class="small" style="margin:5px 0 0;">${escapeHtml(reviewAiResult.sections.nextMove)}</p>
                     </div>
                     ${reviewAiResult.sections.replies.length ? `
                       <div class="card-soft">
-                        <strong class="xs muted" style="text-transform:uppercase;">4. Tailored Reply Options</strong>
+                        <strong class="xs muted" style="text-transform:uppercase;">Tailored Reply Options</strong>
                         <div style="display:flex; flex-direction:column; gap:8px; margin-top:8px;">
-                          ${reviewAiResult.sections.replies.map((r, idx) => `
+                          ${reviewAiResult.sections.replies.map((rep, idx) => `
                             <div class="row-between" style="gap:10px; padding:9px 11px; border-radius:10px; background:var(--card, #FFFFFF); border:1px solid var(--card-border, #E5DDD0);">
                               <div>
-                                <div class="xs muted" style="font-weight:700;">${escapeHtml(r.label)}</div>
-                                <div class="small" style="margin-top:2px;">"${escapeHtml(r.text)}"</div>
+                                <div class="xs muted" style="font-weight:700;">${escapeHtml(rep.label)}</div>
+                                <div class="small" style="margin-top:2px;">"${escapeHtml(rep.text)}"</div>
                               </div>
                               <button class="btn btn-sm" data-action="copy-ai-reply" data-idx="${idx}">Copy</button>
                             </div>
@@ -1019,6 +1190,27 @@ export function initApp(rootEl) {
                 </div>
               `
             ) : ''}
+
+            <div class="divider"></div>
+            <div>
+              <strong class="small">Ask Orbit About This Chat (BYOK Follow-Up)</strong>
+              <p class="xs muted" style="margin:3px 0 8px;">Ask a specific question like "What did she mean by that last text?" or "Should I invite her Thursday or wait?"</p>
+              ${reviewQaHistory.length ? `
+                <div style="display:flex; flex-direction:column; gap:8px; margin-bottom:10px;">
+                  ${reviewQaHistory.map((item) => `
+                    <div class="qa-item">
+                      <div class="xs muted" style="font-weight:700;">You: ${escapeHtml(item.q)}</div>
+                      <div class="small" style="margin-top:4px; white-space:pre-wrap;">${escapeHtml(item.a)}</div>
+                    </div>
+                  `).join('')}
+                </div>
+              ` : ''}
+              ${reviewQaError ? `<div class="feedback-box alert" style="margin-bottom:8px;">${escapeHtml(reviewQaError)}</div>` : ''}
+              <div class="row" style="flex-wrap:wrap;">
+                <input id="review-qa-input" class="input" style="flex:1; min-width:200px;" type="text" value="${escapeHtml(reviewQaDraft)}" placeholder="Ask a follow-up question about this chat..." />
+                <button class="btn btn-sm btn-primary" data-action="ask-followup" ${reviewQaLoading ? 'disabled' : ''}>${reviewQaLoading ? 'Thinking...' : 'Ask'}</button>
+              </div>
+            </div>
           </div>
         ` : ''}
 
@@ -1026,13 +1218,13 @@ export function initApp(rootEl) {
           <div class="card">
             <h3 class="h3" style="margin-bottom:8px;">Saved Review Notes (${state.savedReviews.length})</h3>
             <div style="display:flex; flex-direction:column; gap:8px;">
-              ${state.savedReviews.slice(0, 5).map((r) => `
+              ${state.savedReviews.slice(0, 5).map((sr) => `
                 <div class="card-soft" style="padding:10px 12px;">
                   <div class="row-between">
-                    <strong class="small">${escapeHtml(r.headline)}</strong>
-                    <span class="xs muted">${escapeHtml(r.savedAt)}</span>
+                    <strong class="small">${escapeHtml(sr.headline)}</strong>
+                    <span class="xs muted">${escapeHtml(sr.savedAt)}</span>
                   </div>
-                  <p class="xs muted" style="margin:4px 0 0;">${escapeHtml(r.nextMove)}</p>
+                  <p class="xs muted" style="margin:4px 0 0;">${escapeHtml(sr.nextMove)}</p>
                 </div>
               `).join('')}
             </div>
@@ -1092,7 +1284,7 @@ export function initApp(rootEl) {
     `;
   }
 
-  rootEl.addEventListener('change', (e) => {
+  rootEl.addEventListener('change', async (e) => {
     const target = e.target;
     if (target.id === 'ai-provider-select') {
       const provider = target.value === 'openai' ? 'openai' : 'gemini';
@@ -1110,6 +1302,59 @@ export function initApp(rootEl) {
       render();
     } else if (target.id === 'add-bubble-sender') {
       reviewNewBubbleSender = target.value;
+    } else if (target.id === 'review-file-input' && target.files && target.files[0]) {
+      const file = target.files[0];
+      try {
+        const text = await file.text();
+        const parsed = parseChatFile(text, file.name);
+        reviewAiReqSeq += 1;
+        reviewAiLoading = false;
+        reviewQaLoading = false;
+        reviewRawText = text.length > 20000 ? text.slice(0, 20000) : text;
+        reviewMessages = parsed.messages;
+        reviewShowAllBubbles = false;
+        reviewAiResult = null;
+        reviewQaHistory = [];
+        reviewQaError = '';
+        recomputeReview();
+        render();
+        showToast(parsed.messages.length ? `Imported ${parsed.messages.length} messages (${parsed.detectedFormat})` : 'No messages detected in file');
+      } catch {
+        showToast('Could not read file');
+      }
+    } else if (target.id === 'review-img-input' && target.files && target.files.length) {
+      const files = Array.from(target.files).slice(0, Math.max(0, 6 - reviewImages.length));
+      if (!files.length) {
+        showToast('Maximum 6 screenshots attached');
+        return;
+      }
+      const loaded = [];
+      for (const file of files) {
+        if (!file.type || !file.type.startsWith('image/')) continue;
+        const dataUrl = await new Promise((resolve) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(typeof reader.result === 'string' ? reader.result : '');
+          reader.onerror = () => resolve('');
+          reader.readAsDataURL(file);
+        });
+        const match = dataUrl.match(/^data:([^;]+);base64,(.+)$/);
+        if (match) {
+          loaded.push({
+            mimeType: match[1],
+            base64: match[2],
+            name: file.name,
+            previewUrl: dataUrl
+          });
+        }
+      }
+      if (loaded.length) {
+        reviewAiReqSeq += 1;
+        reviewImages = [...reviewImages, ...loaded].slice(0, 6);
+        reviewAiResult = null;
+        if (!state.aiSettings.apiKey) reviewAiOpen = true;
+        render();
+        showToast(`Attached ${loaded.length} screenshot${loaded.length > 1 ? 's' : ''}`);
+      }
     }
   });
 
@@ -1120,6 +1365,7 @@ export function initApp(rootEl) {
     else if (target.id === 'add-bubble-text') reviewNewBubbleText = target.value;
     else if (target.id === 'ai-model-input') aiDraftModel = target.value;
     else if (target.id === 'ai-key-input') aiDraftKey = target.value;
+    else if (target.id === 'review-qa-input') reviewQaDraft = target.value;
   });
 
   rootEl.addEventListener('click', async (e) => {
@@ -1300,8 +1546,15 @@ export function initApp(rootEl) {
       reviewContext = '';
       reviewMessages = [];
       reviewAnalysis = null;
+      reviewReport = null;
+      reviewImages = [];
+      reviewShowAllBubbles = false;
       reviewAiLoading = false;
       reviewAiResult = null;
+      reviewQaHistory = [];
+      reviewQaDraft = '';
+      reviewQaLoading = false;
+      reviewQaError = '';
       aiDraftModel = state.aiSettings.model;
       aiDraftKey = '';
       render();
@@ -1377,15 +1630,42 @@ export function initApp(rootEl) {
       return;
     }
 
+    if (action === 'set-review-mode') {
+      reviewMode = btn.dataset.mode === 'candid' ? 'candid' : 'calm';
+      recomputeReview();
+      render();
+      showToast(reviewMode === 'candid' ? 'Switched to Candid Mode' : 'Switched to Calm Coach');
+      return;
+    }
+
+    if (action === 'del-review-img') {
+      const idx = Number(btn.dataset.idx);
+      reviewAiReqSeq += 1;
+      reviewImages.splice(idx, 1);
+      reviewAiResult = null;
+      render();
+      return;
+    }
+
+    if (action === 'toggle-all-bubbles') {
+      reviewShowAllBubbles = !reviewShowAllBubbles;
+      render();
+      return;
+    }
+
     if (action === 'load-sample') {
       const sample = SAMPLE_THREADS.find((s) => s.id === btn.dataset.id);
       if (!sample) return;
       reviewAiReqSeq += 1;
       reviewAiLoading = false;
+      reviewQaLoading = false;
       reviewRawText = sample.raw;
       reviewContext = sample.context;
       reviewMessages = parseIMessageText(sample.raw);
+      reviewShowAllBubbles = false;
       reviewAiResult = null;
+      reviewQaHistory = [];
+      reviewQaError = '';
       recomputeReview();
       render();
       showToast('Sample thread loaded');
@@ -1395,11 +1675,18 @@ export function initApp(rootEl) {
     if (action === 'clear-review') {
       reviewAiReqSeq += 1;
       reviewAiLoading = false;
+      reviewQaLoading = false;
       reviewRawText = '';
       reviewContext = '';
       reviewMessages = [];
+      reviewImages = [];
+      reviewShowAllBubbles = false;
       reviewAnalysis = null;
+      reviewReport = null;
       reviewAiResult = null;
+      reviewQaHistory = [];
+      reviewQaDraft = '';
+      reviewQaError = '';
       render();
       return;
     }
@@ -1407,12 +1694,16 @@ export function initApp(rootEl) {
     if (action === 'parse-review') {
       reviewAiReqSeq += 1;
       reviewAiLoading = false;
+      reviewQaLoading = false;
       reviewMessages = parseIMessageText(reviewRawText);
+      reviewShowAllBubbles = false;
       reviewAiResult = null;
+      reviewQaHistory = [];
+      reviewQaError = '';
       recomputeReview();
       render();
-      if (!reviewMessages.length) {
-        showToast('Paste at least one text line to analyze');
+      if (!reviewMessages.length && !reviewImages.length) {
+        showToast('Paste messages, upload a file, or attach screenshots');
       }
       return;
     }
@@ -1455,14 +1746,17 @@ export function initApp(rootEl) {
     }
 
     if (action === 'copy-coach-prompt' && reviewAnalysis) {
-      const prompt = buildCoachPrompt(reviewMessages, reviewAnalysis, reviewContext);
-      copyText(prompt, 'Coach prompt copied!');
+      const prompt = buildCoachPrompt(reviewMessages, reviewAnalysis, reviewContext, {
+        mode: reviewMode,
+        report: reviewReport
+      });
+      copyText(prompt, 'Full report prompt copied!');
       return;
     }
 
     if (action === 'save-review-summary' && reviewAnalysis) {
       const entry = {
-        headline: reviewAnalysis.headline,
+        headline: reviewReport ? reviewReport.verdict.call : reviewAnalysis.headline,
         nextMove: reviewAnalysis.nextMove,
         savedAt: new Date().toLocaleDateString()
       };
@@ -1517,7 +1811,7 @@ export function initApp(rootEl) {
 
       if (!key) {
         reviewAiOpen = true;
-        reviewAiResult = { ok: false, error: 'Please paste your API key first to run a live AI tone read.' };
+        reviewAiResult = { ok: false, error: 'Please paste your API key first to run a live AI report.' };
         render();
         return;
       }
@@ -1533,6 +1827,9 @@ export function initApp(rootEl) {
         apiKey: state.aiSettings.apiKey,
         messages: reviewMessages.map((m) => ({ ...m })),
         analysis: reviewAnalysis,
+        report: reviewReport,
+        images: reviewImages.map(({ mimeType, base64, name }) => ({ mimeType, base64, name })),
+        mode: reviewMode,
         context: reviewContext
       });
       if (reqId !== reviewAiReqSeq) return;
@@ -1542,9 +1839,57 @@ export function initApp(rootEl) {
       return;
     }
 
+    if (action === 'ask-followup') {
+      const q = reviewQaDraft.trim();
+      if (!q) {
+        reviewQaError = 'Type a question about this chat first.';
+        render();
+        return;
+      }
+      const prov = state.aiSettings.provider;
+      const defaultMod = prov === 'openai' ? 'gpt-4o-mini' : 'gemini-2.5-flash';
+      const mod = aiDraftModel.trim() || defaultMod;
+      const key = aiDraftKey.trim();
+      if (!key) {
+        reviewAiOpen = true;
+        reviewQaError = 'Paste your Gemini or OpenAI API key in Settings above to ask follow-up questions.';
+        render();
+        return;
+      }
+      state = { ...state, aiSettings: { provider: prov, model: mod, apiKey: key } };
+      persist();
+
+      const reqId = ++reviewAiReqSeq;
+      reviewQaLoading = true;
+      reviewQaError = '';
+      render();
+
+      const res = await askChatFollowUp({
+        provider: state.aiSettings.provider,
+        model: state.aiSettings.model,
+        apiKey: state.aiSettings.apiKey,
+        messages: reviewMessages.map((m) => ({ ...m })),
+        images: reviewImages.map(({ mimeType, base64, name }) => ({ mimeType, base64, name })),
+        history: reviewQaHistory.map((h) => ({ ...h })),
+        question: q,
+        mode: reviewMode,
+        context: reviewContext
+      });
+      if (reqId !== reviewAiReqSeq) return;
+      reviewQaLoading = false;
+      if (res.ok) {
+        reviewQaHistory = [...reviewQaHistory, { q, a: res.answer }];
+        reviewQaDraft = '';
+      } else {
+        reviewQaError = res.error;
+      }
+      render();
+      return;
+    }
+
     if (action === 'copy-ai-reply' && reviewAiResult?.sections?.replies) {
-      const r = reviewAiResult.sections.replies[Number(btn.dataset.idx)];
-      if (r) copyText(r.text, 'Reply copied!');
+      const rep = reviewAiResult.sections.replies[Number(btn.dataset.idx)];
+      if (rep) copyText(rep.text, 'Reply copied!');
     }
   });
 
